@@ -1,4 +1,3 @@
-import argparse
 from collections import Counter
 from itertools import combinations
 from math import lgamma
@@ -17,48 +16,33 @@ COLORS = {NORMAL: '#116D97', TUMOR: '#B54632'}
 
 
 def main():
-    # Read the ZIP path and output directory, then run the analysis and write the table and plots.
-    parser = argparse.ArgumentParser(description='Run the HNSC_SetA RNA-seq lesson analysis.')
-    parser.add_argument('archive', type=Path, help='Path to HNSC_SetA.zip')
-    parser.add_argument('output_dir', type=Path, help='Directory for the TSV and two plots')
-    args = parser.parse_args()
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-
-    genes, counts, groups = load_data(args.archive)
-    print(f'Sample groups: {dict(Counter(groups))}. Gene rows: {len(genes)}.')
-    print(f"Protein-coding rows: {(genes['gene_type'] == 'protein_coding').sum()}.")
-    for group in (NORMAL, TUMOR):
-        median_reads = np.median(counts[:, groups == group].sum(axis=0))
-        print(f'{group} median total gene counts: {median_reads:.0f}.')
+    # Read the ZIP beside this script and write the table and plots to results/.
+    project_dir = Path(__file__).resolve().parent
+    genes, counts, groups = load_data(project_dir / 'HNSC_SetA.zip')
     expression = median_ratio_normalize(counts)
     results = welch_bonferroni(genes, counts, expression, groups)
     features = exploratory_features(genes, counts, expression)
     scores, variance = sample_pca(features)
-    merges = average_linkage(features)
+    merges, leaves = average_linkage(features)
 
-    results.to_csv(args.output_dir / 'HNSC_SetA_Welch_Bonferroni.tsv', sep='\t', index=False,
-                   float_format='%.12g', mode='x')
-    write_pca(args.output_dir / 'HNSC_SetA_RNAseq_PCA.pdf', scores, variance, groups)
-    write_dendrogram(args.output_dir / 'HNSC_SetA_Dendrogram.pdf', merges, groups)
+    output_dir = project_dir / 'results'
+    output_dir.mkdir(exist_ok=True)
+    results.to_csv(output_dir / 'HNSC_SetA_Welch_Bonferroni.tsv', sep='\t', index=False,
+                   float_format='%.12g')
+    write_pca(output_dir / 'HNSC_SetA_RNAseq_PCA.pdf', scores, variance, groups)
+    write_dendrogram(output_dir / 'HNSC_SetA_Dendrogram.pdf', merges, leaves, groups)
 
-    significant = results[results['bonferroni_p'] < 0.05]
-    up = int((significant['tumor_minus_normal_mean_log2'] > 0).sum())
-    print(f'Tested genes: {len(results)}. Bonferroni hits: {len(significant)} (up {up}, down {len(significant) - up}).')
-    print(f'PCA explained variance: PC1 {variance[0]:.1f}%, PC2 {variance[1]:.1f}%.')
-    for index in merges[-1][:2]:
-        leaves = leaf_order(index, merges, len(groups))
-        print(f'Top-level cluster: {dict(Counter(groups[leaves]))}')
+    print(f'Results saved to {output_dir}')
 
 
 def load_data(archive_path):
     # Read counts and metadata, then align group labels to the order of the count columns.
     with ZipFile(archive_path) as archive:
-        with archive.open('HNSC_SetA/samples.tsv') as sample_file:
-            samples = pd.read_csv(sample_file, sep='\t', dtype=str, keep_default_na=False)
-        with archive.open('HNSC_SetA/clinical.tsv') as clinical_file:
-            clinical = pd.read_csv(clinical_file, sep='\t', dtype=str, keep_default_na=False)
-        with archive.open('HNSC_SetA/rnaseq_counts.tsv') as counts_file:
-            genes = pd.read_csv(counts_file, sep='\t', dtype=str, keep_default_na=False)
+        tables = []
+        for filename in ('samples.tsv', 'clinical.tsv', 'rnaseq_counts.tsv'):
+            with archive.open(f'HNSC_SetA/{filename}') as table_file:
+                tables.append(pd.read_csv(table_file, sep='\t', dtype=str, keep_default_na=False))
+    samples, clinical, genes = tables
 
     samples = samples.set_index('sample_id')
     clinical = clinical.set_index('sample_id')
@@ -192,114 +176,74 @@ def average_linkage(features):
         merged_samples = clusters.pop(left) + clusters.pop(right)
         clusters[sample_count + len(merges)] = merged_samples
         merges.append((left, right, height))
-    return merges
+    _, leaves = clusters.popitem()
+    return merges, leaves
 
 
-def leaf_order(node, merges, sample_count):
-    # Follow the branches to recover the original samples beneath this node.
-    if node < sample_count:
-        return [node]
-    left, right, _ = merges[node - sample_count]
-    return leaf_order(left, merges, sample_count) + leaf_order(right, merges, sample_count)
+def draw_sample(canvas, x, y, group):
+    # Use the same shape and color for each tissue group in both plots.
+    canvas.setFillColor(HexColor(COLORS[group]))
+    if group == NORMAL:
+        canvas.circle(x, y, 4, stroke=0, fill=1)
+    else:
+        canvas.rect(x - 4, y - 4, 8, 8, stroke=0, fill=1)
 
 
-def draw_group_key(canvas, y):
-    # Use the same sample colors and shapes in both plots.
+def start_plot(path, title, subtitle):
+    figure = Canvas(str(path), pagesize=(700, 430))
+    figure.setTitle(title)
+    figure.setFont('Helvetica-Bold', 20)
+    figure.drawString(55, 395, title)
+    figure.setFont('Helvetica', 10)
+    figure.drawString(55, 373, subtitle)
     for x, group, label in [(75, NORMAL, 'Adjacent normal (20)'), (245, TUMOR, 'Tumor (20)')]:
-        canvas.setFillColor(HexColor(COLORS[group]))
-        if group == NORMAL:
-            canvas.circle(x + 4, y + 4, 4, stroke=0, fill=1)
-        else:
-            canvas.rect(x, y, 8, 8, stroke=0, fill=1)
-        canvas.setFillColor(HexColor('#344759'))
-        canvas.setFont('Helvetica', 11)
-        canvas.drawString(x + 14, y, label)
+        draw_sample(figure, x + 4, 349, group)
+        figure.setFillColor(HexColor('#344759'))
+        figure.drawString(x + 14, 345, label)
+    return figure
 
 
 def write_pca(path, scores, variance, groups):
-    # Plot one point per sample and add the tissue labels after PCA has been computed.
-    with path.open('xb') as stream:
-        figure = Canvas(stream, pagesize=(720, 490))
-        figure.setTitle('HNSC_SetA RNA-seq PCA')
-        figure.setFont('Helvetica-Bold', 21)
-        figure.drawString(55, 445, 'HNSC_SetA RNA-seq PCA')
-        draw_group_key(figure, 402)
-
-        left, bottom, width, height = 80, 92, 590, 285
-        minima = (np.floor(scores.min(axis=0) / 25) - 1) * 25
-        maxima = (np.ceil(scores.max(axis=0) / 25) + 1) * 25
-        figure.setFont('Helvetica', 10)
-        for value in np.arange(minima[0], maxima[0] + 1, 25):
-            x = left + (value - minima[0]) / (maxima[0] - minima[0]) * width
-            figure.setStrokeColor(HexColor('#DCE5EC'))
-            figure.line(x, bottom, x, bottom + height)
-            figure.drawCentredString(x, bottom - 16, str(int(value)))
-        for value in np.arange(minima[1], maxima[1] + 1, 25):
-            y = bottom + (value - minima[1]) / (maxima[1] - minima[1]) * height
-            figure.line(left, y, left + width, y)
-            figure.drawRightString(left - 8, y - 3, str(int(value)))
-
-        points = (scores - minima) / (maxima - minima) * [width, height] + [left, bottom]
-        for (x, y), group in zip(points, groups):
-            figure.setFillColor(HexColor(COLORS[group]))
-            if group == NORMAL:
-                figure.circle(x, y, 4.5, fill=1, stroke=0)
-            else:
-                figure.rect(x - 4, y - 4, 8, 8, fill=1, stroke=0)
-
-        figure.setFillColor(HexColor('#344759'))
-        figure.setFont('Helvetica-Bold', 12)
-        figure.drawCentredString(left + width / 2, 49, f'PC1 ({variance[0]:.1f}%)')
-        figure.saveState()
-        figure.translate(32, bottom + height / 2)
-        figure.rotate(90)
-        figure.drawCentredString(0, 0, f'PC2 ({variance[1]:.1f}%)')
-        figure.restoreState()
-        figure.setFont('Helvetica', 10)
-        figure.drawString(55, 23, '500 most variable protein-coding genes. Labels added after PCA.')
-        figure.save()
+    # Each sample contributes its PC1 and PC2 scores and its tissue label.
+    figure = start_plot(path, 'HNSC_SetA RNA-seq PCA', '500 most variable protein-coding genes')
+    left, bottom, width, height = 72, 68, 575, 240
+    low = np.floor(scores.min(axis=0) / 25) * 25 - 25
+    high = np.ceil(scores.max(axis=0) / 25) * 25 + 25
+    figure.line(left, bottom, left + width, bottom)
+    figure.line(left, bottom, left, bottom + height)
+    for fraction in (0, 0.5, 1):
+        x_value, y_value = low + fraction * (high - low)
+        figure.drawCentredString(left + fraction * width, bottom - 15, f'{x_value:g}')
+        figure.drawRightString(left - 7, bottom + fraction * height - 3, f'{y_value:g}')
+    figure.drawCentredString(left + width / 2, 32, f'PC1 ({variance[0]:.1f}%)')
+    figure.drawString(left, bottom + height + 11, f'PC2 ({variance[1]:.1f}%)')
+    points = (scores - low) / (high - low) * [width, height] + [left, bottom]
+    for (x, y), group in zip(points, groups):
+        draw_sample(figure, x, y, group)
+    figure.save()
 
 
-def write_dendrogram(path, merges, groups):
-    # Draw each merge at its linkage distance and mark the tissue group at each leaf.
-    with path.open('xb') as stream:
-        figure = Canvas(stream, pagesize=(740, 430))
-        figure.setTitle('HNSC_SetA hierarchical clustering')
-        figure.setFont('Helvetica-Bold', 21)
-        figure.drawString(45, 393, 'HNSC_SetA hierarchical clustering')
-        figure.setFont('Helvetica', 11)
-        figure.drawString(45, 369, 'Manhattan distance, average linkage, 500 most variable protein-coding genes')
+def write_dendrogram(path, merges, leaves, groups):
+    # Merge distances determine branch heights. Leaf order places the samples left to right.
+    figure = start_plot(path, 'HNSC_SetA hierarchical clustering', 'Manhattan distance, average linkage')
+    bottom = 68
+    positions = {leaf: (80 + j * 570 / (len(leaves) - 1), bottom) for j, leaf in enumerate(leaves)}
+    height_scale = 240 / merges[-1][2]
+    figure.line(68, bottom, 68, bottom + 240)
+    for tick in range(0, int(merges[-1][2]) + 1, 500):
+        figure.drawRightString(62, bottom + height_scale * tick - 3, str(tick))
 
-        n = len(groups)
-        leaves = leaf_order(2 * n - 2, merges, n)
-        positions = {index: (74 + j * 15.6, 74) for j, index in enumerate(leaves)}
-        height_scale = 268 / merges[-1][2]
-        figure.setFont('Helvetica', 9)
-        for tick in range(0, int(merges[-1][2]) + 1, 400):
-            y = 74 + height_scale * tick
-            figure.setStrokeColor(HexColor('#DCE5EC'))
-            figure.line(65, y, 695, y)
-            figure.drawRightString(60, y - 3, str(tick))
+    for index, (left, right, height) in enumerate(merges, len(groups)):
+        xa, ya = positions[left]
+        xb, yb = positions[right]
+        top = bottom + height_scale * height
+        figure.lines([(xa, ya, xa, top), (xb, yb, xb, top), (xa, top, xb, top)])
+        positions[index] = ((xa + xb) / 2, top)
 
-        figure.setStrokeColor(HexColor('#344759'))
-        for index, (left, right, height) in enumerate(merges, n):
-            xa, ya = positions[left]
-            xb, yb = positions[right]
-            top = 74 + height_scale * height
-            figure.lines([(xa, ya, xa, top), (xb, yb, xb, top), (xa, top, xb, top)])
-            positions[index] = ((xa + xb) / 2, top)
-
-        for index in leaves:
-            x, _ = positions[index]
-            group = groups[index]
-            figure.setFillColor(HexColor(COLORS[group]))
-            if group == NORMAL:
-                figure.circle(x, 65, 4, fill=1, stroke=0)
-            else:
-                figure.rect(x - 4, 61, 8, 8, fill=1, stroke=0)
-        draw_group_key(figure, 37)
-        figure.drawString(55, 17, 'One leaf per sample. Group labels were added after clustering.')
-        figure.save()
+    for index in leaves:
+        x, _ = positions[index]
+        draw_sample(figure, x, bottom - 8, groups[index])
+    figure.save()
 
 
 if __name__ == '__main__':
