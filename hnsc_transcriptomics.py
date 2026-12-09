@@ -1,6 +1,5 @@
 from collections import Counter
 from itertools import combinations
-from math import lgamma
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -8,6 +7,7 @@ import numpy as np
 import pandas as pd
 from reportlab.lib.colors import HexColor
 from reportlab.pdfgen.canvas import Canvas
+from scipy.stats import ttest_ind
 
 
 NORMAL = 'Normal'
@@ -80,21 +80,6 @@ def median_ratio_normalize(counts):
     return np.log2(normalized_counts + 1)
 
 
-def two_sided_t_pvalues(t_values, degrees_of_freedom):
-    # Integrate the upper t-distribution tail numerically, then double it for a two-sided test.
-    nodes, weights = np.polynomial.legendre.leggauss(48)
-    lower_angle = np.arctan(np.abs(t_values) / np.sqrt(degrees_of_freedom))
-    half_width = (np.pi / 2 - lower_angle) / 2
-    angles = lower_angle[:, None] + half_width[:, None] * (nodes + 1)
-    density_scale = np.exp([
-        lgamma((df + 1) / 2) - lgamma(df / 2) for df in degrees_of_freedom
-    ]) / np.sqrt(np.pi)
-    integrand = np.cos(angles) ** (degrees_of_freedom[:, None] - 1)
-    weighted_area = integrand @ weights
-    p_values = 2 * density_scale * half_width * weighted_area
-    return np.minimum(1, p_values)
-
-
 def welch_bonferroni(genes, counts, expression, groups):
     # Keep protein-coding genes with at least 10 raw reads in at least 20 samples across both groups.
     protein_coding = genes['gene_type'].to_numpy() == 'protein_coding'
@@ -108,23 +93,13 @@ def welch_bonferroni(genes, counts, expression, groups):
     tumor_mean = tumor.mean(axis=1)
     # A positive difference means higher average log2 expression in tumor samples.
     difference = tumor_mean - normal_mean
-    normal_count = normal.shape[1]
-    tumor_count = tumor.shape[1]
-    normal_mean_variance = normal.var(axis=1, ddof=1) / normal_count
-    tumor_mean_variance = tumor.var(axis=1, ddof=1) / tumor_count
-    difference_variance = normal_mean_variance + tumor_mean_variance
-    if np.any(difference_variance <= 0):
+    # Test one gene per row without assuming equal group variances.
+    test = ttest_ind(tumor, normal, axis=1, equal_var=False)
+    if not np.isfinite(test.statistic).all():
         raise ValueError('A tested gene has no within-group variance.')
 
-    standard_error = np.sqrt(difference_variance)
-    t_values = difference / standard_error
-    degrees_of_freedom = difference_variance ** 2 / (
-        normal_mean_variance ** 2 / (normal_count - 1)
-        + tumor_mean_variance ** 2 / (tumor_count - 1)
-    )
-    p_values = two_sided_t_pvalues(t_values, degrees_of_freedom)
     # Bonferroni multiplies each raw p-value by the number of genes tested and caps it at 1.
-    adjusted = np.minimum(1, p_values * keep.sum())
+    adjusted = np.minimum(1, test.pvalue * keep.sum())
 
     return pd.DataFrame({
         'gene_id': genes.index[keep],
@@ -132,9 +107,9 @@ def welch_bonferroni(genes, counts, expression, groups):
         'normal_mean_log2': normal_mean,
         'tumor_mean_log2': tumor_mean,
         'tumor_minus_normal_mean_log2': difference,
-        'welch_t': t_values,
-        'welch_df': degrees_of_freedom,
-        'p_value': p_values,
+        'welch_t': test.statistic,
+        'welch_df': test.df,
+        'p_value': test.pvalue,
         'bonferroni_p': adjusted,
     }).sort_values(['p_value', 'gene_id'])
 
